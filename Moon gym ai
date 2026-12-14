@@ -1,0 +1,2524 @@
+-- Moon Gym suite: station automation, quest routing, restock, rewards and a live HUD.
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+local Workspace = workspace
+local LocalPlayer = Players.LocalPlayer
+
+local GENV = (getgenv and getgenv()) or _G
+if GENV.MoonGym and type(GENV.MoonGym) == "table" and type(GENV.MoonGym.stop) == "function" then
+    pcall(GENV.MoonGym.stop)
+end
+
+local Session = {
+    alive = true,
+    startedAt = os.clock(),
+    status = "Idle",
+    statusColor = Color3.fromRGB(150, 158, 182),
+    reps = 0,
+    earned = 0,
+    lastRepAt = 0,
+    holdMachine = nil,
+    holdUntil = 0,
+    forceEnter = false,
+    prevQuests = {},
+    runStuck = 0,
+    lastRunProgress = nil,
+    runBlockUntil = 0,
+    state = nil,
+}
+
+function Session.stop()
+    Session.alive = false
+    if Session.destroyUI then
+        pcall(Session.destroyUI)
+    end
+end
+
+GENV.MoonGym = Session
+
+local function log(...)
+    print("[MoonGym]", ...)
+end
+
+local remotes = ReplicatedStorage:WaitForChild("KasRemotes", 15)
+if not remotes then
+    log("KasRemotes not found")
+    return
+end
+
+local ActionRemote = remotes:FindFirstChild("Action")
+local StateRemote = remotes:FindFirstChild("State")
+local QueryRemote = remotes:FindFirstChild("Query")
+local FxRemote = remotes:FindFirstChild("Fx")
+
+if not ActionRemote or not StateRemote or not QueryRemote then
+    log("required remotes missing")
+    return
+end
+
+local Config
+do
+    local shared = ReplicatedStorage:FindFirstChild("KasShared")
+    local module = shared and shared:FindFirstChild("Config")
+    if module then
+        local ok, result = pcall(require, module)
+        if ok and type(result) == "table" then
+            Config = result
+        end
+    end
+end
+
+local State = { data = nil, at = 0 }
+
+local Contest = {
+    active = false,
+    taps = 0,
+    lastJoinAt = 0,
+    pendingUntil = 0,
+    remote = remotes:FindFirstChild("PozYarisma"),
+    arena = Workspace:FindFirstChild("KasPozArena"),
+}
+
+local function applyState(value)
+    if type(value) == "table" then
+        State.data = value
+        State.at = os.clock()
+        Session.state = value
+    end
+end
+
+StateRemote.OnClientEvent:Connect(applyState)
+
+local function queryState()
+    local ok, value = pcall(function()
+        return QueryRemote:InvokeServer("State")
+    end)
+    if ok then
+        applyState(value)
+    end
+    return State.data
+end
+
+local settings = {
+    autoFarm = true,
+    autoQuest = true,
+    autoConsume = true,
+    autoBuyWater = true,
+    autoBuyQuest = true,
+    autoRewards = true,
+    autoDaily = true,
+    autoPlaytime = true,
+    autoSpin = true,
+    autoGene = false,
+    autoBar = true,
+    autoPR = true,
+    autoWeight = true,
+    autoContest = false,
+    esp = false,
+    playerEsp = false,
+    contestCooldown = 180,
+    machine = "Bench",
+    hall = "Ana",
+    repDelay = 0.12,
+    stamFloor = 10,
+    waterReserve = 4,
+    buyBatch = 4,
+    geneReserve = 15000,
+    barReserve = 5000,
+    overlay = true,
+    effects = true,
+    energyDrink = false,
+}
+
+Session.settings = settings
+
+local SETTINGS_FILE = "MoonGymSettings.json"
+local PERSIST_SKIP = { autoFarm = true, autoContest = true }
+
+local function saveSettings()
+    if type(writefile) ~= "function" then
+        return
+    end
+    local payload = {}
+    for key, value in pairs(settings) do
+        local kind = type(value)
+        if not PERSIST_SKIP[key] and (kind == "number" or kind == "boolean" or kind == "string") then
+            payload[key] = value
+        end
+    end
+    pcall(function()
+        writefile(SETTINGS_FILE, HttpService:JSONEncode(payload))
+    end)
+end
+
+local function loadSettings()
+    if type(readfile) ~= "function" then
+        return
+    end
+    local ok, raw = pcall(readfile, SETTINGS_FILE)
+    if not ok or type(raw) ~= "string" or #raw == 0 then
+        return
+    end
+    local decoded
+    local decodeOk = pcall(function()
+        decoded = HttpService:JSONDecode(raw)
+    end)
+    if not decodeOk or type(decoded) ~= "table" then
+        return
+    end
+    for key, value in pairs(settings) do
+        local saved = decoded[key]
+        if not PERSIST_SKIP[key] and type(saved) == type(value) then
+            settings[key] = saved
+        end
+    end
+end
+
+loadSettings()
+Session.saveSettings = saveSettings
+
+local ACCENT = Color3.fromRGB(139, 92, 246)
+local ACCENT2 = Color3.fromRGB(34, 211, 238)
+local GREEN = Color3.fromRGB(74, 222, 128)
+local AMBER = Color3.fromRGB(251, 191, 36)
+local RED = Color3.fromRGB(248, 113, 113)
+local MUTED = Color3.fromRGB(148, 155, 178)
+
+local function fmtShort(value)
+    local number = tonumber(value) or 0
+    local sign = number < 0 and "-" or ""
+    number = math.abs(number)
+    local suffixes = { "", "K", "M", "B", "T" }
+    local index = 1
+    while number >= 1000 and index < #suffixes do
+        number = number / 1000
+        index = index + 1
+    end
+    if index == 1 then
+        return sign .. tostring(math.floor(number))
+    end
+    return sign .. string.format("%.1f%s", number, suffixes[index])
+end
+
+local function fmtInt(value)
+    local number = math.floor(tonumber(value) or 0)
+    local text = tostring(number)
+    local formatted = text:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
+    return formatted
+end
+
+local function setStatus(text, color)
+    Session.status = text
+    Session.statusColor = color or MUTED
+end
+
+local Rayfield
+do
+    local ok, result = pcall(function()
+        return loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+    end)
+    if ok and type(result) == "table" then
+        Rayfield = result
+    else
+        log("Rayfield failed to load: " .. tostring(result))
+    end
+end
+
+local notifyTimes = {}
+local function notify(title, content, duration)
+    local key = tostring(title) .. "|" .. tostring(content)
+    if notifyTimes[key] and os.clock() - notifyTimes[key] < 3 then
+        return
+    end
+    notifyTimes[key] = os.clock()
+    if Rayfield then
+        pcall(function()
+            Rayfield:Notify({
+                Title = title,
+                Content = content,
+                Duration = duration or 4,
+                Image = 0,
+            })
+        end)
+    end
+end
+
+local ACTION_COOLDOWN = {
+    Rep = 0.05,
+    Exit = 0.45,
+    Buy = 0.22,
+    Use = 0.3,
+    AddPlate = 0.2,
+    RemovePlate = 0.2,
+    Spin = 1.8,
+    ClaimDaily = 4,
+    ClaimPlaytime = 0.8,
+    RollGene = 1.5,
+    BuyBar = 2,
+}
+
+local lastAction = {}
+
+local function act(name, ...)
+    if type(name) ~= "string" then
+        return false
+    end
+    local now = os.clock()
+    local cooldown = ACTION_COOLDOWN[name] or 0.1
+    if lastAction[name] and now - lastAction[name] < cooldown then
+        return false
+    end
+    lastAction[name] = now
+    local ok = pcall(ActionRemote.FireServer, ActionRemote, name, ...)
+    return ok
+end
+
+Session.act = act
+
+local FALLBACK_PRICE = {
+    Water = 30,
+    ProteinBar = 140,
+    EnergyDrink = 500,
+    ProteinShake = 700,
+    PreWorkout = 1000,
+    Creatine = 300,
+}
+
+local function itemPrice(key)
+    if Config and type(Config.ItemPrice) == "function" then
+        local ok, value = pcall(Config.ItemPrice, key)
+        if ok and type(value) == "number" and value > 0 and value < 1e9 then
+            return value
+        end
+    end
+    return FALLBACK_PRICE[key] or 50
+end
+
+local function inventoryOf(state)
+    local inventory = state and state.Inventory
+    if type(inventory) ~= "table" then
+        return {}
+    end
+    return inventory
+end
+
+local function itemCount(key)
+    local count = inventoryOf(State.data)[key]
+    if type(count) == "number" then
+        return count
+    end
+    return 0
+end
+
+local function machineKind(machine)
+    local definition = Config and Config.Machines and Config.Machines[machine]
+    return definition and definition.Kind or nil
+end
+
+local machineDisplays = {}
+
+local function machineDisplay(machine)
+    local definition = Config and Config.Machines and Config.Machines[machine]
+    return definition and definition.Display or machine
+end
+
+local function stationFolder()
+    local gym = Workspace:FindFirstChild("KasGym")
+    return gym and gym:FindFirstChild("Stations")
+end
+
+local function machineList()
+    local seen, list = {}, {}
+    local folder = stationFolder()
+    if folder then
+        for _, station in ipairs(folder:GetChildren()) do
+            local machine = station:GetAttribute("Machine")
+            if type(machine) == "string" and not seen[machine] then
+                seen[machine] = true
+                list[#list + 1] = machine
+                machineDisplays[machine] = machineDisplay(machine)
+            end
+        end
+    end
+    if #list == 0 then
+        for _, machine in ipairs({
+            "AbMachine", "BarbellCurl", "Bench", "CalfRaise", "ChestPress", "Crunch",
+            "Curl", "Deadlift", "HipThrust", "LatPulldown", "LegCurl", "LegExtension",
+            "LegPress", "PecDeck", "PreacherCurl", "Squat", "SumoDeadlift", "Treadmill",
+            "WristCurl",
+        }) do
+            list[#list + 1] = machine
+            machineDisplays[machine] = machineDisplay(machine)
+        end
+    end
+    table.sort(list)
+    return list
+end
+
+local questDefs = {}
+if Config and type(Config.QuestPool) == "table" then
+    for _, definition in ipairs(Config.QuestPool) do
+        questDefs[definition.Id] = definition
+    end
+end
+
+local function activeQuests()
+    local state = State.data
+    local list = {}
+    for index, quest in pairs(state and state.Quests or {}) do
+        local definition = questDefs[quest.Id]
+        list[#list + 1] = {
+            index = index,
+            id = quest.Id,
+            progress = tonumber(quest.P) or 0,
+            goal = tonumber(quest.G) or (definition and definition.Goal) or 0,
+            reward = tonumber(quest.R) or (definition and definition.Reward) or 0,
+            kind = definition and definition.Kind,
+            machine = definition and definition.Machine,
+            short = definition and (definition.Short or definition.Text) or tostring(quest.Id),
+        }
+    end
+    table.sort(list, function(a, b)
+        return a.index < b.index
+    end)
+    return list
+end
+
+local function hasStationFor(machine)
+    local folder = stationFolder()
+    if not folder then
+        return false
+    end
+    for _, station in ipairs(folder:GetChildren()) do
+        if station:GetAttribute("Machine") == machine then
+            return true
+        end
+    end
+    return false
+end
+
+local function buyQuestNeeding()
+    for _, quest in ipairs(activeQuests()) do
+        if quest.kind == "buy" and quest.progress < quest.goal then
+            return quest
+        end
+    end
+    return nil
+end
+
+local function nextBar(state)
+    if not Config or type(Config.Bars) ~= "table" then
+        return nil
+    end
+    local owned = state and state.Bars or {}
+    for _, bar in ipairs(Config.Bars) do
+        if not owned[bar.Id] and (tonumber(bar.Price) or 0) > 0 then
+            return bar
+        end
+    end
+    return nil
+end
+
+local function barCap()
+    if not Config or type(Config.Bars) ~= "table" then
+        return 250
+    end
+    local tier = tonumber(State.data and State.data.BarTier) or 1
+    local bar = Config.Bars[tier] or Config.Bars[1]
+    return tonumber(bar and bar.Cap) or 100
+end
+
+local function plateOptions()
+    local owned = State.data and State.data.Bars or {}
+    local list = {}
+    for _, plate in ipairs(Config and Config.Plates or {}) do
+        local info = Config and Config.PlateInfo and Config.PlateInfo[plate]
+        local required = info and info.Bar
+        if not required or owned[required] then
+            list[#list + 1] = plate
+        end
+    end
+    table.sort(list, function(a, b)
+        return a > b
+    end)
+    return list
+end
+
+local function platePlan(want, slots)
+    local plan = {}
+    local placed = 0
+    for _, plate in ipairs(plateOptions()) do
+        if #plan >= slots then
+            break
+        end
+        while #plan < slots and placed + plate <= want + 0.001 do
+            plan[#plan + 1] = plate
+            placed = placed + plate
+        end
+    end
+    return plan, placed
+end
+
+local function configureWeight()
+    local state = State.data
+    local station = state and state.Station
+    if not (station and station.Machine) or machineKind(station.Machine) == "Cardio" then
+        return false
+    end
+
+    local definition = Config and Config.Machines and Config.Machines[station.Machine]
+    local base = tonumber(definition and definition.Bar) or 0
+    local target = math.min(barCap(), tonumber(station.MaxKG) or barCap())
+    local plates = station.Plates or {}
+    local weight = tonumber(station.Weight) or 0
+
+    if math.abs(weight - target) <= 1.2 and #plates > 0 then
+        return false
+    end
+
+    local plan, placed = platePlan(math.max(0, target - base), 9)
+    if #plates == #plan and math.abs(weight - (placed + base)) < 0.05 then
+        return false
+    end
+
+    if #plates > 0 then
+        for _ = 1, #plates + 2 do
+            if not Session.alive then
+                return false
+            end
+            act("RemovePlate")
+            task.wait(0.24)
+            local current = State.data and State.data.Station
+            if not current or #(current.Plates or {}) == 0 then
+                break
+            end
+        end
+    end
+
+    for _, plate in ipairs(plan) do
+        if not Session.alive then
+            return false
+        end
+        act("AddPlate", plate)
+        task.wait(0.24)
+    end
+
+    local final = State.data and State.data.Station
+    if final and Session.toast then
+        Session.toast(string.format("Weight set  %s KG", fmtShort(final.Weight or 0)), ACCENT2)
+    end
+    return true
+end
+
+Session.configureWeight = configureWeight
+
+local function currentStationMachine()
+    local state = State.data
+    return state and state.Station and state.Station.Machine or nil
+end
+
+local function findFreeStation(machine, hall)
+    local folder = stationFolder()
+    if not folder then
+        return nil
+    end
+    local fallback
+    for _, station in ipairs(folder:GetChildren()) do
+        if station:GetAttribute("Machine") == machine and station:GetAttribute("InUse") == false then
+            local prompt = station:FindFirstChild("UsePrompt", true)
+            if prompt and prompt.Enabled then
+                local stationHall = station:GetAttribute("Hall")
+                if stationHall == nil or hall == "Any" or stationHall == hall then
+                    return station, prompt
+                end
+                if stationHall == "Ana" and not fallback then
+                    fallback = { station, prompt }
+                end
+            end
+        end
+    end
+    if fallback then
+        return fallback[1], fallback[2]
+    end
+    return nil
+end
+
+local function findAnyFree(hall)
+    local folder = stationFolder()
+    if not folder then
+        return nil
+    end
+    local fallback
+    for _, station in ipairs(folder:GetChildren()) do
+        if station:GetAttribute("InUse") == false then
+            local prompt = station:FindFirstChild("UsePrompt", true)
+            if prompt and prompt.Enabled then
+                local stationHall = station:GetAttribute("Hall")
+                if stationHall == nil or hall == "Any" or stationHall == hall then
+                    return station, prompt
+                end
+                if not fallback then
+                    fallback = { station, prompt }
+                end
+            end
+        end
+    end
+    if fallback then
+        return fallback[1], fallback[2]
+    end
+    return nil
+end
+
+local function enterStation(machine)
+    local state = State.data
+    if state and state.Station and state.Station.Machine == machine then
+        return true
+    end
+    if state and state.Station then
+        act("Exit")
+        task.wait(0.55)
+    end
+
+    local station, prompt = findFreeStation(machine, settings.hall)
+    if not station then
+        return false
+    end
+
+    local character = LocalPlayer.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if not root then
+        return false
+    end
+
+    local anchor = station:FindFirstChild("Anchor", true) or prompt.Parent
+    if anchor then
+        local position
+        if anchor:IsA("BasePart") then
+            position = anchor.Position
+        else
+            local ok, pivot = pcall(function()
+                return anchor:GetPivot().Position
+            end)
+            if ok then
+                position = pivot
+            end
+        end
+        if position then
+            pcall(function()
+                root.CFrame = CFrame.new(position + Vector3.new(0, 2.5, 0))
+            end)
+        end
+    end
+
+    task.wait(0.2)
+    pcall(fireproximityprompt, prompt)
+
+    local deadline = os.clock() + 3
+    local refired = false
+    while Session.alive and os.clock() < deadline do
+        task.wait(0.1)
+        local current = State.data
+        if current and current.Station and current.Station.Machine == machine then
+            Session.forceEnter = false
+            return true
+        end
+        if not refired and os.clock() > deadline - 1.6 then
+            refired = true
+            pcall(fireproximityprompt, prompt)
+        end
+    end
+    return false
+end
+
+Session.enterStation = enterStation
+
+local function estimateCost()
+    local station = State.data and State.data.Station
+    if station and Config and type(Config.StaminaCost) == "function" then
+        local ok, value = pcall(Config.StaminaCost, tonumber(station.Weight) or 0, 1, tonumber(station.MaxKG) or 1)
+        if ok and type(value) == "number" and value > 0 then
+            return value
+        end
+    end
+    return 7
+end
+
+local function buyWater(count)
+    count = math.floor(math.max(1, math.min(count or 1, 10)))
+    local bought = 0
+    for _ = 1, count do
+        if not Session.alive then
+            break
+        end
+        local state = State.data
+        if not state or (tonumber(state.Money) or 0) < itemPrice("Water") then
+            break
+        end
+        if act("Buy", "Water") then
+            bought = bought + 1
+            task.wait(0.4)
+        else
+            task.wait(0.2)
+        end
+    end
+    return bought
+end
+
+Session.buyWater = buyWater
+
+local function waitForStamina(floor)
+    setStatus("Resting", ACCENT2)
+    local last = tonumber(State.data and State.data.Stamina) or 0
+    local idle = 0
+    local started = os.clock()
+
+    while Session.alive do
+        task.wait(0.5)
+        local state = State.data
+        local current = tonumber(state and state.Stamina) or 0
+        if current >= floor then
+            return true
+        end
+        if current > last + 0.05 then
+            idle = 0
+            last = current
+        else
+            idle = idle + 0.5
+        end
+
+        if idle >= 10 then
+            if currentStationMachine() then
+                act("Exit")
+                task.wait(0.6)
+            end
+            setStatus("Resting", ACCENT2)
+            local outsideLast = current
+            local outsideIdle = 0
+            local maxStamina = tonumber(State.data and State.data.MaxStamina) or 100
+            local target = math.max(floor, maxStamina * 0.35)
+            while Session.alive and (tonumber(State.data and State.data.Stamina) or 0) < target do
+                task.wait(1)
+                local nextValue = tonumber(State.data and State.data.Stamina) or 0
+                if nextValue > outsideLast + 0.1 then
+                    outsideIdle = 0
+                    outsideLast = nextValue
+                else
+                    outsideIdle = outsideIdle + 1
+                end
+                if outsideIdle >= 45 then
+                    break
+                end
+            end
+            return (tonumber(State.data and State.data.Stamina) or 0) >= floor
+        end
+
+        if os.clock() - started > 120 then
+            return false
+        end
+    end
+    return false
+end
+
+local function consumeItem(key)
+    if itemCount(key) <= 0 then
+        return false
+    end
+    if act("Use", key) then
+        notify("Consumed", key .. " used", 2)
+        task.wait(0.65)
+        return true
+    end
+    return false
+end
+
+local function ensureStamina()
+    local state = State.data
+    if not state then
+        return false
+    end
+    local stamina = tonumber(state.Stamina) or 0
+    local maxStamina = math.max(tonumber(state.MaxStamina) or 1, 1)
+    local cost = estimateCost()
+    local floor = math.max(cost + 1.2, maxStamina * settings.stamFloor / 100)
+    if stamina >= floor then
+        return true
+    end
+
+    setStatus("Stamina", AMBER)
+
+    if settings.autoConsume then
+        if settings.energyDrink and itemCount("EnergyDrink") > 0 then
+            consumeItem("EnergyDrink")
+            state = State.data
+            if (tonumber(state and state.Stamina) or 0) >= cost then
+                return true
+            end
+        end
+
+        if itemCount("Water") > 0 then
+            consumeItem("Water")
+            state = State.data
+            if (tonumber(state and state.Stamina) or 0) >= floor then
+                return true
+            end
+        end
+
+        if itemCount("ProteinBar") > 0 and itemCount("Water") <= 0 then
+            consumeItem("ProteinBar")
+            state = State.data
+            if (tonumber(state and state.Stamina) or 0) >= floor then
+                return true
+            end
+        end
+
+        if settings.autoBuyWater and (tonumber(state and state.Money) or 0) >= itemPrice("Water") then
+            local bought = buyWater(math.max(1, settings.buyBatch))
+            if bought > 0 then
+                task.wait(0.3)
+                if itemCount("Water") > 0 then
+                    consumeItem("Water")
+                    state = State.data
+                    if (tonumber(state and state.Stamina) or 0) >= floor then
+                        return true
+                    end
+                end
+            end
+        end
+    end
+
+    return waitForStamina(floor)
+end
+
+local function repDuration()
+    local character = LocalPlayer.Character
+    if not character then
+        return 1.8
+    end
+    local attribute = tonumber(character:GetAttribute("RepDur"))
+    if attribute and attribute > 0 then
+        return attribute
+    end
+    if Config and type(Config.RepDuration) == "function" then
+        local ok, value = pcall(Config.RepDuration, character)
+        if ok and type(value) == "number" and value > 0 then
+            return value
+        end
+    end
+    return 1.8
+end
+
+local function waitRepWindow()
+    local character = LocalPlayer.Character
+    if not character then
+        return false
+    end
+    local duration = repDuration() + settings.repDelay
+
+    local sinceLocal = os.clock() - (Session.lastRepAt or 0)
+    local localWait = duration - sinceLocal
+    if localWait > 0 then
+        task.wait(localWait)
+    end
+
+    local repTime = tonumber(character:GetAttribute("RepT")) or 0
+    if repTime > 0 then
+        local elapsed = Workspace:GetServerTimeNow() - repTime
+        local remaining = duration - elapsed
+        if remaining > 0 then
+            local deadline = os.clock() + remaining + 1
+            while Session.alive and os.clock() < deadline do
+                local now = Workspace:GetServerTimeNow()
+                if now - repTime >= duration then
+                    break
+                end
+                task.wait(math.clamp(duration - (now - repTime), 0.02, 0.1))
+            end
+        end
+    end
+    return true
+end
+
+local function findRunQuest()
+    for _, quest in ipairs(activeQuests()) do
+        if quest.kind == "run" and quest.progress < quest.goal then
+            return quest
+        end
+    end
+    return nil
+end
+
+local PR_ORDER = {
+    "AbMachine", "Crunch", "CalfRaise", "WristCurl", "PecDeck", "ChestPress",
+    "LegExtension", "LegCurl", "LatPulldown", "PreacherCurl", "BarbellCurl",
+    "HipThrust", "LegPress", "Deadlift", "Squat", "SumoDeadlift", "Bench",
+}
+
+local function currentPRQuest()
+    for _, quest in ipairs(activeQuests()) do
+        if quest.kind == "pr" and quest.progress < quest.goal then
+            return quest
+        end
+    end
+    return nil
+end
+
+local function resolveDesiredMachine()
+    if not settings.autoQuest then
+        return settings.machine
+    end
+    local list = activeQuests()
+    for _, quest in ipairs(list) do
+        if quest.kind == "reps" and quest.machine and quest.progress < quest.goal and hasStationFor(quest.machine) then
+            return quest.machine
+        end
+    end
+
+    local prQuest = currentPRQuest()
+    if prQuest and settings.autoPR and os.clock() >= (Session.prCooldownUntil or 0) then
+        if Session.prCap ~= barCap() then
+            Session.prCap = barCap()
+            Session.prChecked = {}
+        end
+        if Session.prQuestId ~= prQuest.id or (Session.prLastProgress and prQuest.progress < Session.prLastProgress) then
+            Session.prChecked = {}
+        end
+        Session.prQuestId = prQuest.id
+        Session.prLastProgress = prQuest.progress
+        for _, machine in ipairs(PR_ORDER) do
+            if hasStationFor(machine) and not (Session.prChecked and Session.prChecked[machine]) then
+                return machine
+            end
+        end
+        Session.prCooldownUntil = os.clock() + 240
+    end
+
+    if os.clock() >= (Session.runBlockUntil or 0) then
+        for _, quest in ipairs(list) do
+            if quest.kind == "run" and quest.progress < quest.goal then
+                return "Treadmill"
+            end
+        end
+    end
+    for _, quest in ipairs(list) do
+        if (quest.kind == "kg" or quest.kind == "pr") and quest.progress < quest.goal then
+            local machine = settings.machine
+            if machine and hasStationFor(machine) then
+                return machine
+            end
+        end
+    end
+    return settings.machine
+end
+
+local function farmLoop()
+    while Session.alive do
+        if not settings.autoFarm then
+            setStatus("Idle", MUTED)
+            task.wait(0.35)
+            continue
+        end
+
+        if settings.autoContest and (Contest.active or os.clock() < (Contest.pendingUntil or 0)) then
+            setStatus("Contest", ACCENT)
+            task.wait(0.6)
+            continue
+        end
+
+        if Session.forceEnter then
+            Session.forceEnter = false
+            if currentStationMachine() then
+                act("Exit")
+                task.wait(0.5)
+            end
+            Session.holdMachine = nil
+        end
+
+        local state = State.data
+        if not state then
+            setStatus("Connecting", ACCENT2)
+            queryState()
+            task.wait(1)
+            continue
+        end
+
+        if Session.prProbe then
+            if os.clock() < Session.prProbe.at then
+                task.wait(0.25)
+                continue
+            end
+            Session.prChecked[Session.prProbe.machine] = true
+            Session.prProbe = nil
+        end
+
+        local desired = resolveDesiredMachine()
+        local current = currentStationMachine()
+
+        if current and Session.holdMachine == current and os.clock() < Session.holdUntil then
+            desired = current
+        end
+
+        if current ~= desired then
+            setStatus("Traveling", ACCENT2)
+            local entered = enterStation(desired)
+            if not entered then
+                local alternative, alternativePrompt = findAnyFree(settings.hall)
+                if alternative and alternativePrompt then
+                    local alternativeMachine = alternative:GetAttribute("Machine")
+                    if enterStation(alternativeMachine) then
+                        Session.holdMachine = alternativeMachine
+                        Session.holdUntil = os.clock() + 15
+                        desired = alternativeMachine
+                        current = alternativeMachine
+                    else
+                        setStatus("Waiting for station", AMBER)
+                        task.wait(1)
+                        continue
+                    end
+                else
+                    setStatus("Waiting for station", AMBER)
+                    task.wait(1.2)
+                    continue
+                end
+            else
+                current = desired
+            end
+        end
+
+        state = State.data
+        if not (state and state.Station) then
+            task.wait(0.3)
+            continue
+        end
+
+        if settings.autoWeight and machineKind(desired) ~= "Cardio" then
+            local station = state.Station
+            local target = math.min(barCap(), tonumber(station.MaxKG) or barCap())
+            local weightKey = string.format(
+                "%s|%d|%d",
+                tostring(station.Machine),
+                math.floor(barCap()),
+                math.floor(target / 5)
+            )
+            if Session.weightKey ~= weightKey then
+                Session.weightKey = weightKey
+                Session.weightRetryKey = nil
+                if configureWeight() then
+                    setStatus("Weight", AMBER)
+                end
+                state = State.data
+                if not (state and state.Station) then
+                    continue
+                end
+            elseif math.abs((state.Station.Weight or 0) - target) > 1.3 and Session.weightRetryKey ~= weightKey then
+                Session.weightRetryKey = weightKey
+                if configureWeight() then
+                    setStatus("Weight", AMBER)
+                end
+            end
+        end
+
+        if machineKind(desired) == "Cardio" then
+            setStatus("Running", ACCENT2)
+            local quest = findRunQuest()
+            if quest then
+                if Session.lastRunProgress == quest.progress then
+                    Session.runStuck = Session.runStuck + 1
+                else
+                    Session.runStuck = 0
+                    Session.lastRunProgress = quest.progress
+                end
+                if Session.runStuck >= 20 then
+                    Session.runBlockUntil = os.clock() + 120
+                    Session.runStuck = 0
+                    notify("Treadmill stall", "Skipping run quest for 2 minutes", 4)
+                end
+            end
+            task.wait(1)
+            continue
+        end
+
+        if not ensureStamina() then
+            task.wait(0.7)
+            continue
+        end
+
+        if not waitRepWindow() then
+            task.wait(0.2)
+            continue
+        end
+
+        setStatus("Farming", GREEN)
+        if act("Rep") then
+            Session.lastRepAt = os.clock()
+            local prQuest = currentPRQuest()
+            if settings.autoPR and prQuest then
+                Session.prChecked = Session.prChecked or {}
+                Session.prProbe = {
+                    machine = desired,
+                    progress = prQuest.progress,
+                    at = os.clock() + 2.6,
+                }
+            end
+        end
+        task.wait(0.06)
+    end
+end
+
+local function restockLoop()
+    while Session.alive do
+        task.wait(2.5)
+        local state = State.data
+        if not state then
+            continue
+        end
+
+        local inventory = inventoryOf(state)
+        local water = tonumber(inventory.Water) or 0
+        if settings.autoBuyWater and water < settings.waterReserve then
+            local missing = settings.waterReserve - water
+            local batch = math.min(settings.buyBatch, missing)
+            if batch > 0 and (tonumber(state.Money) or 0) >= itemPrice("Water") then
+                buyWater(batch)
+            end
+        end
+
+        if settings.autoQuest and settings.autoBuyQuest then
+            local quest = buyQuestNeeding()
+            if quest then
+                local need = math.min(quest.goal - quest.progress, 5)
+                if need > 0 and (tonumber(State.data.Money) or 0) >= itemPrice("Water") * need then
+                    for _ = 1, need do
+                        if not act("Buy", "Water") then
+                            break
+                        end
+                        task.wait(0.45)
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function rewardLoop()
+    while Session.alive do
+        task.wait(2)
+        if not settings.autoRewards then
+            continue
+        end
+        local state = State.data
+        if not state then
+            continue
+        end
+
+        if settings.autoDaily and state.DailyReady then
+            act("ClaimDaily")
+        end
+
+        if settings.autoPlaytime and Config and type(Config.PlaytimeRewards) == "table" then
+            local claimed = state.PlayClaimed or {}
+            for index, reward in ipairs(Config.PlaytimeRewards) do
+                local done = claimed[index] or claimed[tostring(index)]
+                if not done and (tonumber(state.SessionMinutes) or 0) >= (tonumber(reward.Min) or 0) then
+                    act("ClaimPlaytime", index)
+                    task.wait(0.7)
+                    break
+                end
+            end
+        end
+
+        if settings.autoSpin then
+            if (tonumber(state.LuckySpins) or 0) > 0 then
+                act("Spin", true)
+            elseif (tonumber(state.Spins) or 0) > 0 or (tonumber(state.SpinIn) or 1) <= 0 then
+                act("Spin")
+            end
+        end
+
+        if settings.autoGene and (tonumber(state.Rolls) or 0) > 0 and (tonumber(state.Money) or 0) >= settings.geneReserve then
+            act("RollGene")
+            task.wait(1)
+        end
+
+        if settings.autoBar then
+            local bar = nextBar(state)
+            if bar and (tonumber(state.Money) or 0) >= ((tonumber(bar.Price) or 0) + settings.barReserve) then
+                if act("BuyBar", bar.Id) then
+                    notify("Bar upgrade", "Buying " .. tostring(bar.Name or bar.Id), 4)
+                    Session.weightKey = nil
+                    task.wait(2)
+                end
+            end
+        end
+    end
+end
+
+local function heartbeatLoop()
+    local lastSave = os.clock()
+    while Session.alive do
+        task.wait(3)
+        if not State.data or os.clock() - State.at > 7 then
+            queryState()
+        end
+        if os.clock() - lastSave > 15 then
+            lastSave = os.clock()
+            saveSettings()
+        end
+    end
+end
+
+local function guard(name, fn)
+    task.spawn(function()
+        while Session.alive do
+            local ok, err = pcall(fn)
+            if not ok then
+                log(name .. " error: " .. tostring(err))
+                task.wait(3)
+            else
+                break
+            end
+        end
+    end)
+end
+
+local overlayParent
+do
+    if type(gethui) == "function" then
+        local ok, value = pcall(gethui)
+        if ok and value then
+            overlayParent = value
+        end
+    end
+    if not overlayParent then
+        overlayParent = LocalPlayer:WaitForChild("PlayerGui")
+    end
+end
+
+for _, parent in ipairs({ overlayParent, LocalPlayer:FindFirstChild("PlayerGui") }) do
+    if parent then
+        local old = parent:FindFirstChild("MoonGymOverlay")
+        if old then
+            old:Destroy()
+        end
+    end
+end
+
+local function mk(class, properties, parent)
+    local object = Instance.new(class)
+    for key, value in pairs(properties) do
+        object[key] = value
+    end
+    if parent then
+        object.Parent = parent
+    end
+    return object
+end
+
+local function tween(object, duration, properties, style, direction)
+    local animation = TweenService:Create(
+        object,
+        TweenInfo.new(duration, style or Enum.EasingStyle.Quad, direction or Enum.EasingDirection.Out),
+        properties
+    )
+    animation:Play()
+    return animation
+end
+
+local gui = mk("ScreenGui", {
+    Name = "MoonGymOverlay",
+    ResetOnSpawn = false,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+    DisplayOrder = 60,
+    IgnoreGuiInset = false,
+}, overlayParent)
+
+local hud = {
+    gui = gui,
+    questRows = {},
+    lastStamina = -1,
+    statusText = "",
+    toastToken = 0,
+    lastStatus = "",
+}
+
+hud.glow = mk("Frame", {
+    Name = "Glow",
+    Position = UDim2.fromOffset(10, 10),
+    Size = UDim2.fromOffset(308, 216),
+    BackgroundColor3 = ACCENT,
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+    ZIndex = 1,
+}, gui)
+mk("UICorner", { CornerRadius = UDim.new(0, 18) }, hud.glow)
+
+local root = mk("Frame", {
+    Name = "Root",
+    Position = UDim2.fromOffset(14, 14),
+    Size = UDim2.fromOffset(300, 208),
+    BackgroundColor3 = Color3.fromRGB(10, 11, 16),
+    BackgroundTransparency = 0.06,
+    BorderSizePixel = 0,
+    ZIndex = 2,
+}, gui)
+hud.root = root
+mk("UICorner", { CornerRadius = UDim.new(0, 14) }, root)
+
+local stroke = mk("UIStroke", {
+    Color = ACCENT,
+    Transparency = 0.55,
+    Thickness = 1,
+}, root)
+hud.stroke = stroke
+
+local accentBar = mk("Frame", {
+    Name = "Accent",
+    Size = UDim2.new(1, 0, 0, 3),
+    BackgroundColor3 = Color3.fromRGB(255, 255, 255),
+    BorderSizePixel = 0,
+    ZIndex = 3,
+}, root)
+mk("UICorner", { CornerRadius = UDim.new(0, 2) }, accentBar)
+local accentGradient = mk("UIGradient", {
+    Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, ACCENT),
+        ColorSequenceKeypoint.new(1, ACCENT2),
+    }),
+}, accentBar)
+hud.accentGradient = accentGradient
+
+mk("TextLabel", {
+    Name = "Title",
+    Position = UDim2.fromOffset(14, 10),
+    Size = UDim2.fromOffset(150, 18),
+    BackgroundTransparency = 1,
+    Font = Enum.Font.GothamBold,
+    Text = "MOON GYM",
+    TextColor3 = Color3.fromRGB(240, 243, 252),
+    TextSize = 16,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    ZIndex = 3,
+}, root)
+
+mk("TextLabel", {
+    Name = "Subtitle",
+    Position = UDim2.fromOffset(14, 27),
+    Size = UDim2.fromOffset(160, 12),
+    BackgroundTransparency = 1,
+    Font = Enum.Font.GothamMedium,
+    Text = "AUTO FARM SUITE",
+    TextColor3 = MUTED,
+    TextSize = 9,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    ZIndex = 3,
+}, root)
+
+local chip = mk("Frame", {
+    Name = "StatusChip",
+    Position = UDim2.fromOffset(202, 12),
+    Size = UDim2.fromOffset(84, 20),
+    BackgroundColor3 = Color3.fromRGB(18, 20, 28),
+    BorderSizePixel = 0,
+    ZIndex = 3,
+}, root)
+mk("UICorner", { CornerRadius = UDim.new(0, 10) }, chip)
+hud.chipStroke = mk("UIStroke", { Color = MUTED, Transparency = 0.55, Thickness = 1 }, chip)
+hud.chipText = mk("TextLabel", {
+    Name = "Label",
+    Size = UDim2.fromScale(1, 1),
+    BackgroundTransparency = 1,
+    Font = Enum.Font.GothamBold,
+    Text = "IDLE",
+    TextColor3 = MUTED,
+    TextSize = 10,
+    ZIndex = 4,
+}, chip)
+
+mk("Frame", {
+    Name = "Line",
+    Position = UDim2.fromOffset(14, 45),
+    Size = UDim2.new(1, -28, 0, 1),
+    BackgroundColor3 = Color3.fromRGB(42, 46, 60),
+    BackgroundTransparency = 0.4,
+    BorderSizePixel = 0,
+    ZIndex = 3,
+}, root)
+
+local statColumns = {
+    { key = "money", label = "MONEY", x = 14, width = 92 },
+    { key = "strength", label = "STRENGTH", x = 108, width = 92 },
+    { key = "kg", label = "TOTAL KG", x = 202, width = 84 },
+}
+
+for _, column in ipairs(statColumns) do
+    mk("TextLabel", {
+        Name = column.key .. "Label",
+        Position = UDim2.fromOffset(column.x, 51),
+        Size = UDim2.fromOffset(column.width, 10),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.GothamMedium,
+        Text = column.label,
+        TextColor3 = MUTED,
+        TextSize = 8,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        ZIndex = 3,
+    }, root)
+    hud[column.key] = mk("TextLabel", {
+        Name = column.key,
+        Position = UDim2.fromOffset(column.x, 61),
+        Size = UDim2.fromOffset(column.width, 16),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.GothamBold,
+        Text = "0",
+        TextColor3 = Color3.fromRGB(236, 240, 250),
+        TextSize = 13,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        ZIndex = 3,
+    }, root)
+end
+
+mk("TextLabel", {
+    Name = "StaminaLabel",
+    Position = UDim2.fromOffset(14, 82),
+    Size = UDim2.fromOffset(120, 10),
+    BackgroundTransparency = 1,
+    Font = Enum.Font.GothamMedium,
+    Text = "STAMINA",
+    TextColor3 = MUTED,
+    TextSize = 8,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    ZIndex = 3,
+}, root)
+
+hud.staminaText = mk("TextLabel", {
+    Name = "StaminaValue",
+    Position = UDim2.fromOffset(170, 82),
+    Size = UDim2.fromOffset(116, 10),
+    BackgroundTransparency = 1,
+    Font = Enum.Font.GothamMedium,
+    Text = "0 / 0",
+    TextColor3 = MUTED,
+    TextSize = 9,
+    TextXAlignment = Enum.TextXAlignment.Right,
+    ZIndex = 3,
+}, root)
+
+local staminaBack = mk("Frame", {
+    Name = "StaminaBack",
+    Position = UDim2.fromOffset(14, 96),
+    Size = UDim2.fromOffset(272, 7),
+    BackgroundColor3 = Color3.fromRGB(27, 30, 41),
+    BorderSizePixel = 0,
+    ZIndex = 3,
+}, root)
+mk("UICorner", { CornerRadius = UDim.new(1, 0) }, staminaBack)
+
+hud.staminaFill = mk("Frame", {
+    Name = "StaminaFill",
+    Size = UDim2.fromScale(0, 1),
+    BackgroundColor3 = ACCENT2,
+    BorderSizePixel = 0,
+    ZIndex = 4,
+}, staminaBack)
+mk("UICorner", { CornerRadius = UDim.new(1, 0) }, hud.staminaFill)
+
+mk("TextLabel", {
+    Name = "QuestHeader",
+    Position = UDim2.fromOffset(14, 111),
+    Size = UDim2.fromOffset(120, 10),
+    BackgroundTransparency = 1,
+    Font = Enum.Font.GothamMedium,
+    Text = "QUESTS",
+    TextColor3 = MUTED,
+    TextSize = 8,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    ZIndex = 3,
+}, root)
+
+for index = 1, 3 do
+    local row = mk("Frame", {
+        Name = "Quest" .. index,
+        Position = UDim2.fromOffset(14, 125 + (index - 1) * 20),
+        Size = UDim2.fromOffset(272, 18),
+        BackgroundTransparency = 1,
+        ZIndex = 3,
+    }, root)
+
+    local nameLabel = mk("TextLabel", {
+        Name = "Name",
+        Size = UDim2.fromOffset(190, 18),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.GothamMedium,
+        Text = "",
+        TextColor3 = Color3.fromRGB(206, 212, 228),
+        TextSize = 10,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        ZIndex = 4,
+    }, row)
+
+    local progressLabel = mk("TextLabel", {
+        Name = "Progress",
+        Position = UDim2.fromOffset(192, 0),
+        Size = UDim2.fromOffset(80, 18),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.GothamBold,
+        Text = "",
+        TextColor3 = MUTED,
+        TextSize = 9,
+        TextXAlignment = Enum.TextXAlignment.Right,
+        ZIndex = 4,
+    }, row)
+
+    local barBack = mk("Frame", {
+        Name = "Bar",
+        Position = UDim2.fromOffset(0, 15),
+        Size = UDim2.fromOffset(272, 2),
+        BackgroundColor3 = Color3.fromRGB(31, 35, 47),
+        BorderSizePixel = 0,
+        ZIndex = 3,
+    }, row)
+
+    local barFill = mk("Frame", {
+        Name = "Fill",
+        Size = UDim2.fromScale(0, 1),
+        BackgroundColor3 = ACCENT,
+        BorderSizePixel = 0,
+        ZIndex = 4,
+    }, barBack)
+
+    hud.questRows[index] = {
+        name = nameLabel,
+        progress = progressLabel,
+        bar = barFill,
+    }
+end
+
+hud.footer = mk("TextLabel", {
+    Name = "Footer",
+    Position = UDim2.fromOffset(14, 188),
+    Size = UDim2.fromOffset(272, 12),
+    BackgroundTransparency = 1,
+    Font = Enum.Font.GothamMedium,
+    Text = "0 reps  |  0 KG  |  $0",
+    TextColor3 = MUTED,
+    TextSize = 9,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    ZIndex = 3,
+}, root)
+
+local toastFrame = mk("Frame", {
+    Name = "Toast",
+    Position = UDim2.fromOffset(14, 220),
+    Size = UDim2.fromOffset(300, 26),
+    BackgroundColor3 = Color3.fromRGB(16, 18, 26),
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+    Visible = false,
+    ZIndex = 2,
+}, gui)
+mk("UICorner", { CornerRadius = UDim.new(0, 10) }, toastFrame)
+hud.toastStroke = mk("UIStroke", { Color = ACCENT, Transparency = 0.6, Thickness = 1 }, toastFrame)
+hud.toastText = mk("TextLabel", {
+    Name = "Label",
+    Size = UDim2.fromScale(1, 1),
+    BackgroundTransparency = 1,
+    Font = Enum.Font.GothamMedium,
+    Text = "",
+    TextColor3 = Color3.fromRGB(232, 236, 246),
+    TextSize = 10,
+    ZIndex = 3,
+}, toastFrame)
+
+local function pulse()
+    if not hud.glow then
+        return
+    end
+    hud.glow.BackgroundTransparency = 0.62
+    tween(hud.glow, 0.5, { BackgroundTransparency = 1 })
+end
+
+local function floatText(text)
+    if not settings.effects or not hud.root then
+        return
+    end
+    local label = mk("TextLabel", {
+        Position = UDim2.fromOffset(210, 112),
+        Size = UDim2.fromOffset(74, 14),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.GothamBold,
+        Text = text,
+        TextColor3 = GREEN,
+        TextSize = 11,
+        TextTransparency = 0.1,
+        TextXAlignment = Enum.TextXAlignment.Right,
+        ZIndex = 6,
+    }, hud.root)
+    tween(label, 0.8, {
+        Position = UDim2.fromOffset(210, 92),
+        TextTransparency = 1,
+    })
+    task.delay(0.9, function()
+        if label then
+            label:Destroy()
+        end
+    end)
+end
+
+local function toast(text, color)
+    if not hud.toastText then
+        return
+    end
+    hud.toastToken = hud.toastToken + 1
+    local token = hud.toastToken
+    hud.toastText.Text = text
+    hud.toastStroke.Color = color or ACCENT
+    toastFrame.Visible = true
+    toastFrame.BackgroundTransparency = 0.12
+    hud.toastText.TextTransparency = 0
+    toastFrame.Position = UDim2.fromOffset(14, 220)
+
+    tween(toastFrame, 0.25, { Position = UDim2.fromOffset(14, 216) })
+
+    task.delay(2.2, function()
+        if hud.toastToken ~= token then
+            return
+        end
+        tween(toastFrame, 0.3, { BackgroundTransparency = 1, Position = UDim2.fromOffset(14, 220) })
+        tween(hud.toastText, 0.3, { TextTransparency = 1 })
+        task.delay(0.35, function()
+            if hud.toastToken == token then
+                toastFrame.Visible = false
+            end
+        end)
+    end)
+end
+
+Session.toast = toast
+
+if FxRemote then
+    FxRemote.OnClientEvent:Connect(function(kind, player, _)
+        if kind ~= "RepDone" or player ~= LocalPlayer then
+            return
+        end
+        local station = State.data and State.data.Station
+        local weight = station and tonumber(station.Weight) or 0
+        if weight > 0 then
+            Session.kg = (Session.kg or 0) + weight
+        end
+        Session.reps = (Session.reps or 0) + 1
+        if settings.overlay and settings.effects then
+            pulse()
+            if weight > 0 then
+                floatText("+" .. fmtInt(weight) .. " KG")
+            end
+        end
+    end)
+end
+
+local function updateOverlay()
+    if not hud.root then
+        return
+    end
+    gui.Enabled = settings.overlay
+
+    local state = State.data
+    local money = tonumber(state and state.Money) or 0
+    local stamina = tonumber(state and state.Stamina) or 0
+    local maxStamina = math.max(tonumber(state and state.MaxStamina) or 1, 1)
+    local totalKg = tonumber(state and state.TotalKG) or 0
+
+    local strength = 0
+    local leaderstats = LocalPlayer:FindFirstChild("leaderstats")
+    if leaderstats then
+        local stat = leaderstats:FindFirstChild("Strength")
+        if stat then
+            strength = tonumber(stat.Value) or 0
+        end
+    end
+
+    hud.money.Text = "$" .. fmtShort(money)
+    hud.strength.Text = fmtShort(strength)
+    hud.kg.Text = fmtShort(totalKg)
+    hud.staminaText.Text = string.format("%d / %d", math.floor(stamina), math.floor(maxStamina))
+
+    local ratio = math.clamp(stamina / maxStamina, 0, 1)
+    if math.abs(ratio - hud.lastStamina) > 0.003 then
+        hud.lastStamina = ratio
+        tween(hud.staminaFill, 0.25, { Size = UDim2.fromScale(ratio, 1) })
+    end
+    if ratio <= 0.15 then
+        hud.staminaFill.BackgroundColor3 = RED
+    elseif ratio <= 0.35 then
+        hud.staminaFill.BackgroundColor3 = AMBER
+    else
+        hud.staminaFill.BackgroundColor3 = ACCENT2
+    end
+
+    if hud.statusText ~= Session.status then
+        hud.statusText = Session.status
+        hud.chipText.Text = string.upper(Session.status)
+        hud.chipText.TextColor3 = Session.statusColor
+        hud.chipStroke.Color = Session.statusColor
+    end
+
+    local quests = activeQuests()
+    local current = {}
+    for index = 1, 3 do
+        local row = hud.questRows[index]
+        local quest = quests[index]
+        if quest then
+            current[quest.id] = quest.reward
+            row.name.Text = string.sub(quest.short or quest.id, 1, 28)
+            row.progress.Text = string.format("%d/%d", math.floor(quest.progress), math.floor(quest.goal))
+            local progressRatio = math.clamp(quest.progress / math.max(quest.goal, 1), 0, 1)
+            row.bar.Size = UDim2.fromScale(progressRatio, 1)
+            if progressRatio >= 1 then
+                row.bar.BackgroundColor3 = GREEN
+                row.progress.TextColor3 = GREEN
+            else
+                row.bar.BackgroundColor3 = ACCENT
+                row.progress.TextColor3 = MUTED
+            end
+        else
+            row.name.Text = "—"
+            row.progress.Text = ""
+            row.bar.Size = UDim2.fromScale(0, 1)
+        end
+    end
+
+    for id, reward in pairs(Session.prevQuests or {}) do
+        if not current[id] then
+            Session.earned = (Session.earned or 0) + (tonumber(reward) or 0)
+            toast("Quest complete  +$" .. fmtInt(reward or 0), GREEN)
+        end
+    end
+    Session.prevQuests = current
+
+    local elapsed = math.max(0, os.clock() - Session.startedAt)
+    hud.footer.Text = string.format(
+        "%d reps  |  %s KG  |  $%s  |  %02d:%02d",
+        Session.reps or 0,
+        fmtShort(Session.kg or 0),
+        fmtShort(Session.earned or 0),
+        math.floor(elapsed / 60),
+        math.floor(elapsed % 60)
+    )
+end
+
+if type(queryState) == "function" and not State.data then
+    pcall(queryState)
+end
+
+task.spawn(function()
+    while Session.alive do
+        pcall(updateOverlay)
+        task.wait(0.25)
+    end
+end)
+
+Contest.remote = Contest.remote or remotes:FindFirstChild("PozYarisma")
+Contest.arena = Contest.arena or Workspace:FindFirstChild("KasPozArena")
+Session.contest = Contest
+
+if Contest.remote then
+    Contest.remote.OnClientEvent:Connect(function(kind, payload)
+        if kind == "Basla" then
+            if Contest.active or os.clock() <= (Contest.pendingUntil or 0) then
+                Contest.active = true
+                Contest.pendingUntil = 0
+                setStatus("Contest", ACCENT)
+                notify("Pose contest", "Joined, tapping", 3)
+            end
+        elseif kind == "Katildi" then
+            Contest.active = true
+            Contest.pendingUntil = 0
+        elseif kind == "Sonuc" and type(payload) == "table" then
+            for _, entry in ipairs(payload) do
+                if type(entry) == "table" and entry.Ben == LocalPlayer.UserId then
+                    local score = math.floor(tonumber(entry.Puan) or 0)
+                    local reward = math.floor(tonumber(entry.Odul) or 0)
+                    if reward > 0 then
+                        Session.earned = (Session.earned or 0) + reward
+                        toast(string.format("Contest  %s pts  +$%s", fmtShort(score), fmtInt(reward)), GREEN)
+                    else
+                        toast(string.format("Contest  %s pts", fmtShort(score)), ACCENT)
+                    end
+                    break
+                end
+            end
+        elseif kind == "Bitti" then
+            local wasActive = Contest.active
+            Contest.active = false
+            Contest.pendingUntil = 0
+            if wasActive then
+                notify("Pose contest", "Finished, heading back", 3)
+                Session.forceEnter = true
+            end
+            Contest.lastJoinAt = os.clock() + 15
+        elseif kind == "RakipYok" then
+            Contest.active = false
+            Contest.pendingUntil = 0
+            Contest.lastJoinAt = os.clock() + 30
+        end
+    end)
+end
+
+local function contestLoop()
+    local arena, remote = Contest.arena, Contest.remote
+    if not (arena and remote) then
+        return
+    end
+
+    while Session.alive do
+        task.wait(0.15)
+        if not settings.autoContest then
+            task.wait(0.5)
+            continue
+        end
+
+        if Contest.active then
+            local durum = arena:GetAttribute("Durum")
+            if durum == "Poz" then
+                remote:FireServer("Tik", math.random(4, 6))
+                Contest.taps = Contest.taps + 1
+                task.wait(0.04)
+            else
+                task.wait(0.2)
+            end
+        elseif os.clock() >= (Contest.lastJoinAt or 0) + math.max(30, tonumber(settings.contestCooldown) or 180) then
+            local durum = arena:GetAttribute("Durum")
+            if durum == "Bos" or durum == "Sayim" then
+                if currentStationMachine() then
+                    act("Exit")
+                    task.wait(0.5)
+                end
+                Contest.pendingUntil = os.clock() + 8
+                Contest.lastJoinAt = os.clock()
+                setStatus("Contest", ACCENT)
+                pcall(function()
+                    remote:FireServer("Katil", "Grup")
+                end)
+                task.wait(3)
+            else
+                task.wait(1)
+            end
+        else
+            task.wait(1)
+        end
+    end
+end
+
+local function joinContestNow()
+    local remote = Contest.remote
+    if not remote then
+        notify("Pose contest", "Remote unavailable", 3)
+        return
+    end
+    settings.autoContest = true
+    if currentStationMachine() then
+        act("Exit")
+        task.wait(0.5)
+    end
+    Contest.pendingUntil = os.clock() + 8
+    Contest.lastJoinAt = os.clock() + 30
+    setStatus("Contest", ACCENT)
+    pcall(function()
+        remote:FireServer("Katil", "Grup")
+    end)
+end
+
+Session.joinContest = joinContestNow
+
+local espGui = mk("ScreenGui", {
+    Name = "MoonGymEsp",
+    ResetOnSpawn = false,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+    DisplayOrder = 40,
+}, overlayParent)
+
+local stationLabels = {}
+local playerLabels = {}
+
+local function stationAnchor(station)
+    local anchor = station:FindFirstChild("Anchor", true)
+    if anchor and anchor:IsA("BasePart") then
+        return anchor
+    end
+    for _, child in ipairs(station:GetDescendants()) do
+        if child:IsA("BasePart") then
+            return child
+        end
+    end
+    return nil
+end
+
+local function stationLabel(station)
+    local record = stationLabels[station]
+    if record then
+        return record
+    end
+    local anchor = stationAnchor(station)
+    if not anchor then
+        return nil
+    end
+
+    local billboard = mk("BillboardGui", {
+        Name = "Info",
+        AlwaysOnTop = true,
+        LightInfluence = 0,
+        Size = UDim2.fromOffset(148, 32),
+        StudsOffsetWorldSpace = Vector3.new(0, 2.8, 0),
+        Adornee = anchor,
+    }, espGui)
+
+    local frame = mk("Frame", {
+        Size = UDim2.fromScale(1, 1),
+        BackgroundColor3 = Color3.fromRGB(10, 11, 16),
+        BackgroundTransparency = 0.15,
+        BorderSizePixel = 0,
+    }, billboard)
+    mk("UICorner", { CornerRadius = UDim.new(0, 6) }, frame)
+
+    local title = mk("TextLabel", {
+        Position = UDim2.fromOffset(6, 3),
+        Size = UDim2.new(1, -12, 0, 13),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.GothamBold,
+        Text = "",
+        TextColor3 = Color3.fromRGB(238, 241, 250),
+        TextSize = 10,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+    }, frame)
+
+    local state = mk("TextLabel", {
+        Position = UDim2.fromOffset(6, 16),
+        Size = UDim2.new(1, -12, 0, 11),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.GothamMedium,
+        Text = "",
+        TextColor3 = MUTED,
+        TextSize = 9,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, frame)
+
+    record = { billboard = billboard, title = title, state = state }
+    stationLabels[station] = record
+    return record
+end
+
+local function playerLabel(player)
+    local character = player.Character
+    local head = character and character:FindFirstChild("Head")
+    if not head then
+        return nil
+    end
+
+    local record = playerLabels[player]
+    if record then
+        if record.head == head then
+            return record
+        end
+        pcall(function()
+            record.billboard:Destroy()
+        end)
+        playerLabels[player] = nil
+    end
+
+    local billboard = mk("BillboardGui", {
+        Name = "Info",
+        AlwaysOnTop = true,
+        LightInfluence = 0,
+        Size = UDim2.fromOffset(132, 18),
+        StudsOffsetWorldSpace = Vector3.new(0, 2.4, 0),
+        Adornee = head,
+    }, espGui)
+
+    local label = mk("TextLabel", {
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.GothamMedium,
+        Text = "",
+        TextColor3 = Color3.fromRGB(224, 230, 244),
+        TextSize = 10,
+        TextStrokeTransparency = 0.35,
+    }, billboard)
+
+    record = { billboard = billboard, label = label, head = head }
+    playerLabels[player] = record
+    return record
+end
+
+local function clearEsp()
+    for station, record in pairs(stationLabels) do
+        pcall(function()
+            record.billboard:Destroy()
+        end)
+        stationLabels[station] = nil
+    end
+    for player, record in pairs(playerLabels) do
+        pcall(function()
+            record.billboard:Destroy()
+        end)
+        playerLabels[player] = nil
+    end
+end
+
+local function espLoop()
+    while Session.alive do
+        task.wait(0.6)
+        if not (settings.esp or settings.playerEsp) then
+            if next(stationLabels) or next(playerLabels) then
+                clearEsp()
+            end
+            continue
+        end
+
+        local character = LocalPlayer.Character
+        local root = character and character:FindFirstChild("HumanoidRootPart")
+
+        if settings.esp then
+            local folder = stationFolder()
+            if folder then
+                for _, station in ipairs(folder:GetChildren()) do
+                    local record = stationLabel(station)
+                    if record then
+                        local machine = station:GetAttribute("Machine")
+                        local hall = station:GetAttribute("Hall") or "?"
+                        local busy = station:GetAttribute("InUse")
+                        record.title.Text = machineDisplay(machine)
+                        record.state.Text = string.format(
+                            "%s  |  %s",
+                            tostring(hall),
+                            busy and "BUSY" or "FREE"
+                        )
+                        record.state.TextColor3 = busy and MUTED or GREEN
+                    end
+                end
+            end
+        elseif next(stationLabels) then
+            for station, record in pairs(stationLabels) do
+                pcall(function()
+                    record.billboard:Destroy()
+                end)
+                stationLabels[station] = nil
+            end
+        end
+
+        if settings.playerEsp then
+            for _, player in ipairs(Players:GetPlayers()) do
+                if player ~= LocalPlayer then
+                    local record = playerLabel(player)
+                    if record then
+                        local distance = 0
+                        if root then
+                            local head = record.head
+                            distance = (head.Position - root.Position).Magnitude
+                        end
+                        record.label.Text = string.format("%s  [%d]", player.Name, math.floor(distance))
+                    end
+                end
+            end
+            for player, record in pairs(playerLabels) do
+                if player.Parent ~= Players or not player.Character or not player.Character:FindFirstChild("Head") then
+                    pcall(function()
+                        record.billboard:Destroy()
+                    end)
+                    playerLabels[player] = nil
+                end
+            end
+        elseif next(playerLabels) then
+            for player, record in pairs(playerLabels) do
+                pcall(function()
+                    record.billboard:Destroy()
+                end)
+                playerLabels[player] = nil
+            end
+        end
+    end
+end
+
+local machines = machineList()
+if not hasStationFor(settings.machine) then
+    settings.machine = machines[1] or "Bench"
+end
+if settings.hall ~= "Ana" and settings.hall ~= "Titan" and settings.hall ~= "Any" then
+    settings.hall = "Ana"
+end
+local machineOptions = {}
+local displayToMachine = {}
+for _, machine in ipairs(machines) do
+    local display = machineDisplay(machine)
+    if displayToMachine[display] then
+        display = display .. " (" .. machine .. ")"
+    end
+    displayToMachine[display] = machine
+    machineOptions[#machineOptions + 1] = display
+end
+
+local function selectedMachineDisplay()
+    local target = settings.machine
+    for _, machine in ipairs(machines) do
+        if machine == target then
+            return machineDisplay(machine)
+        end
+    end
+    return machineOptions[1] or "Bench Press"
+end
+
+local window
+if Rayfield then
+    window = Rayfield:CreateWindow({
+        Name = "Moon Gym",
+        LoadingTitle = "Moon Gym",
+        LoadingSubtitle = "auto farm suite",
+        Theme = "Amethyst",
+        DisableRayfieldPrompts = false,
+        DisableBuildWarnings = true,
+        ConfigurationSaving = {
+            Enabled = false,
+        },
+        KeySystem = false,
+    })
+
+    local dashboard = window:CreateTab("Dashboard", 0)
+    dashboard:CreateSection("Automation")
+
+    dashboard:CreateToggle({
+        Name = "Auto Farm",
+        CurrentValue = settings.autoFarm,
+        Flag = "AutoFarm",
+        Callback = function(value)
+            settings.autoFarm = value
+            if value then
+                notify("Auto Farm", "Starting station loop", 3)
+            else
+                setStatus("Idle", MUTED)
+            end
+        end,
+    })
+
+    dashboard:CreateToggle({
+        Name = "Auto Quest Routing",
+        CurrentValue = settings.autoQuest,
+        Flag = "AutoQuest",
+        Callback = function(value)
+            settings.autoQuest = value
+        end,
+    })
+
+    dashboard:CreateToggle({
+        Name = "Auto Consume Stamina Items",
+        CurrentValue = settings.autoConsume,
+        Flag = "AutoConsume",
+        Callback = function(value)
+            settings.autoConsume = value
+        end,
+    })
+
+    dashboard:CreateToggle({
+        Name = "Auto Buy Water",
+        CurrentValue = settings.autoBuyWater,
+        Flag = "AutoWater",
+        Callback = function(value)
+            settings.autoBuyWater = value
+        end,
+    })
+
+    dashboard:CreateToggle({
+        Name = "Auto Rewards",
+        CurrentValue = settings.autoRewards,
+        Flag = "AutoRewards",
+        Callback = function(value)
+            settings.autoRewards = value
+        end,
+    })
+
+    dashboard:CreateSection("Controls")
+
+    dashboard:CreateButton({
+        Name = "Force Re-Enter Station",
+        Callback = function()
+            Session.forceEnter = true
+            notify("Station", "Re-entering", 2)
+        end,
+    })
+
+    dashboard:CreateButton({
+        Name = "Leave Station",
+        Callback = function()
+            act("Exit")
+        end,
+    })
+
+    dashboard:CreateParagraph({
+        Title = "How it works",
+        Content = "Pick a fallback machine in the Farm tab. Quest routing overrides it when a rep quest is active, so the bot moves to the needed station, lifts until the quest swaps, then picks the next one.",
+    })
+
+    local farmTab = window:CreateTab("Farm", 0)
+    farmTab:CreateSection("Station")
+
+    farmTab:CreateDropdown({
+        Name = "Fallback Machine",
+        Options = machineOptions,
+        CurrentOption = { selectedMachineDisplay() },
+        MultipleOptions = false,
+        Flag = "Machine",
+        Callback = function(option)
+            local value = type(option) == "table" and option[1] or option
+            local machine = displayToMachine[value]
+            if machine then
+                settings.machine = machine
+            end
+        end,
+    })
+
+    farmTab:CreateDropdown({
+        Name = "Hall",
+        Options = { "Ana", "Titan", "Any" },
+        CurrentOption = { settings.hall },
+        MultipleOptions = false,
+        Flag = "Hall",
+        Callback = function(option)
+            local value = type(option) == "table" and option[1] or option
+            if value == "Ana" or value == "Titan" or value == "Any" then
+                settings.hall = value
+            end
+        end,
+    })
+
+    farmTab:CreateSlider({
+        Name = "Extra Rep Delay",
+        Range = { 0, 1 },
+        Increment = 0.05,
+        Suffix = "s",
+        CurrentValue = settings.repDelay,
+        Flag = "RepDelay",
+        Callback = function(value)
+            settings.repDelay = value
+        end,
+    })
+
+    farmTab:CreateSlider({
+        Name = "Stamina Floor",
+        Range = { 0, 60 },
+        Increment = 1,
+        Suffix = "%",
+        CurrentValue = settings.stamFloor,
+        Flag = "StaminaFloor",
+        Callback = function(value)
+            settings.stamFloor = value
+        end,
+    })
+
+    farmTab:CreateToggle({
+        Name = "Use Energy Drink When Low",
+        CurrentValue = settings.energyDrink,
+        Flag = "EnergyDrink",
+        Callback = function(value)
+            settings.energyDrink = value
+        end,
+    })
+
+    farmTab:CreateSection("Weight")
+
+    farmTab:CreateToggle({
+        Name = "Auto Weight To Bar Cap",
+        CurrentValue = settings.autoWeight,
+        Flag = "AutoWeight",
+        Callback = function(value)
+            settings.autoWeight = value
+            Session.weightKey = nil
+        end,
+    })
+
+    farmTab:CreateParagraph({
+        Title = "Weight logic",
+        Content = "Every station is loaded up to its own MaxKG or the current bar cap, whichever is lower. Locked plates are ignored, so upgrades go in automatically once a stronger bar is owned.",
+    })
+
+    farmTab:CreateSection("Restock")
+
+    farmTab:CreateSlider({
+        Name = "Water Reserve",
+        Range = { 0, 20 },
+        Increment = 1,
+        CurrentValue = settings.waterReserve,
+        Flag = "WaterReserve",
+        Callback = function(value)
+            settings.waterReserve = value
+        end,
+    })
+
+    farmTab:CreateSlider({
+        Name = "Buy Batch",
+        Range = { 1, 10 },
+        Increment = 1,
+        CurrentValue = settings.buyBatch,
+        Flag = "BuyBatch",
+        Callback = function(value)
+            settings.buyBatch = value
+        end,
+    })
+
+    farmTab:CreateButton({
+        Name = "Buy 10 Water",
+        Callback = function()
+            buyWater(10)
+        end,
+    })
+
+    local questTab = window:CreateTab("Quests", 0)
+    questTab:CreateSection("Quest Automation")
+
+    questTab:CreateToggle({
+        Name = "Complete Shop Quests",
+        CurrentValue = settings.autoBuyQuest,
+        Flag = "AutoBuyQuest",
+        Callback = function(value)
+            settings.autoBuyQuest = value
+        end,
+    })
+
+    questTab:CreateToggle({
+        Name = "PR Machine Cycling",
+        CurrentValue = settings.autoPR,
+        Flag = "AutoPR",
+        Callback = function(value)
+            settings.autoPR = value
+        end,
+    })
+
+    questTab:CreateButton({
+        Name = "Refresh Quest Data",
+        Callback = function()
+            queryState()
+            notify("Quests", "State refreshed", 2)
+        end,
+    })
+
+    questTab:CreateParagraph({
+        Title = "Routing order",
+        Content = "Rep quests first, then treadmill runs, then kg and PR goals. Shop quests are finished with cheap water purchases from the restock loop. The live quest list is always on the HUD.",
+    })
+
+    local rewardsTab = window:CreateTab("Rewards", 0)
+    rewardsTab:CreateSection("Claims")
+
+    rewardsTab:CreateToggle({
+        Name = "Daily Reward",
+        CurrentValue = settings.autoDaily,
+        Flag = "AutoDaily",
+        Callback = function(value)
+            settings.autoDaily = value
+        end,
+    })
+
+    rewardsTab:CreateToggle({
+        Name = "Playtime Rewards",
+        CurrentValue = settings.autoPlaytime,
+        Flag = "AutoPlaytime",
+        Callback = function(value)
+            settings.autoPlaytime = value
+        end,
+    })
+
+    rewardsTab:CreateToggle({
+        Name = "Free Spin",
+        CurrentValue = settings.autoSpin,
+        Flag = "AutoSpin",
+        Callback = function(value)
+            settings.autoSpin = value
+        end,
+    })
+
+    rewardsTab:CreateToggle({
+        Name = "Roll Genes With Free Rolls",
+        CurrentValue = settings.autoGene,
+        Flag = "AutoGene",
+        Callback = function(value)
+            settings.autoGene = value
+        end,
+    })
+
+    rewardsTab:CreateSlider({
+        Name = "Gene Roll Reserve",
+        Range = { 0, 50000 },
+        Increment = 500,
+        Suffix = "$",
+        CurrentValue = settings.geneReserve,
+        Flag = "GeneReserve",
+        Callback = function(value)
+            settings.geneReserve = value
+        end,
+    })
+
+    rewardsTab:CreateSection("Bar Shop")
+
+    rewardsTab:CreateToggle({
+        Name = "Auto Upgrade Bar",
+        CurrentValue = settings.autoBar,
+        Flag = "AutoBar",
+        Callback = function(value)
+            settings.autoBar = value
+        end,
+    })
+
+    rewardsTab:CreateSlider({
+        Name = "Bar Upgrade Reserve",
+        Range = { 0, 50000 },
+        Increment = 500,
+        Suffix = "$",
+        CurrentValue = settings.barReserve,
+        Flag = "BarReserve",
+        Callback = function(value)
+            settings.barReserve = value
+        end,
+    })
+
+    rewardsTab:CreateButton({
+        Name = "Claim Playtime Now",
+        Callback = function()
+            local state = State.data
+            local claimed = state and state.PlayClaimed or {}
+            if Config and Config.PlaytimeRewards then
+                for index, reward in ipairs(Config.PlaytimeRewards) do
+                    if not claimed[index] and not claimed[tostring(index)] and (tonumber(state and state.SessionMinutes) or 0) >= (tonumber(reward.Min) or 0) then
+                        act("ClaimPlaytime", index)
+                        task.wait(0.7)
+                    end
+                end
+            end
+        end,
+    })
+
+    local contestTab = window:CreateTab("Contest", 0)
+    contestTab:CreateSection("Pose Contest")
+
+    contestTab:CreateToggle({
+        Name = "Auto Join + Tap",
+        CurrentValue = settings.autoContest,
+        Flag = "AutoContest",
+        Callback = function(value)
+            settings.autoContest = value
+            Contest.lastJoinAt = os.clock() - (tonumber(settings.contestCooldown) or 180) + 10
+            if value then
+                notify("Pose contest", "Watching the arena", 3)
+            end
+        end,
+    })
+
+    contestTab:CreateSlider({
+        Name = "Minutes Between Contests",
+        Range = { 1, 10 },
+        Increment = 1,
+        Suffix = "m",
+        CurrentValue = math.floor(settings.contestCooldown / 60),
+        Flag = "ContestCooldown",
+        Callback = function(value)
+            settings.contestCooldown = value * 60
+        end,
+    })
+
+    contestTab:CreateButton({
+        Name = "Join Now",
+        Callback = function()
+            joinContestNow()
+        end,
+    })
+
+    contestTab:CreateParagraph({
+        Title = "How it plays",
+        Content = "When the arena is idle the script joins the group contest, exits the station first, taps during every pose round, and returns to the gym once results are in. Rewards show up as a toast and in the session total.",
+    })
+
+    local extrasTab = window:CreateTab("Extras", 0)
+    extrasTab:CreateSection("Overlay")
+
+    extrasTab:CreateToggle({
+        Name = "Show HUD",
+        CurrentValue = settings.overlay,
+        Flag = "Overlay",
+        Callback = function(value)
+            settings.overlay = value
+            gui.Enabled = value
+        end,
+    })
+
+    extrasTab:CreateToggle({
+        Name = "Rep Effects",
+        CurrentValue = settings.effects,
+        Flag = "Effects",
+        Callback = function(value)
+            settings.effects = value
+        end,
+    })
+
+    extrasTab:CreateSection("ESP")
+
+    extrasTab:CreateToggle({
+        Name = "Station Info",
+        CurrentValue = settings.esp,
+        Flag = "StationEsp",
+        Callback = function(value)
+            settings.esp = value
+        end,
+    })
+
+    extrasTab:CreateToggle({
+        Name = "Player Labels",
+        CurrentValue = settings.playerEsp,
+        Flag = "PlayerEsp",
+        Callback = function(value)
+            settings.playerEsp = value
+        end,
+    })
+
+    extrasTab:CreateSection("Script")
+
+    extrasTab:CreateButton({
+        Name = "Unload",
+        Callback = function()
+            Session.stop()
+            notify("Moon Gym", "Unloaded", 2)
+        end,
+    })
+
+    extrasTab:CreateParagraph({
+        Title = "Status",
+        Content = "The HUD shows live money, stamina, quest progress and session reps. Quest rewards are collected automatically by the game; the script only completes the objectives.",
+    })
+else
+    toast("Rayfield failed to load, UI unavailable", RED)
+end
+
+guard("farm", farmLoop)
+guard("restock", restockLoop)
+guard("rewards", rewardLoop)
+guard("heartbeat", heartbeatLoop)
+guard("contest", contestLoop)
+guard("esp", espLoop)
+
+Session.destroyUI = function()
+    Session.alive = false
+    pcall(saveSettings)
+    if window and Rayfield then
+        pcall(function()
+            Rayfield:Destroy()
+        end)
+    end
+    if gui then
+        gui:Destroy()
+    end
+    if espGui then
+        espGui:Destroy()
+    end
+end
+
+log("ready, machine=" .. tostring(settings.machine))
+notify("Moon Gym", "Farm suite loaded. Enable Auto Farm to start.", 6)
+
